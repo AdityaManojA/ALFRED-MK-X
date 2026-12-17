@@ -165,7 +165,9 @@ VOICE_SLEEP_DRAIN_SETTLE_S: float = 0.5
 PREBUFFER_CUSHION_BYTES: int = 7200    # ~150 ms at 24 kHz / 16-bit mono for underrun immunity
 PREBUFFER_MAX_WAIT_S: float = 0.12     # Maximum pre-buffer wait window (120 ms)
 AUDIO_OUTPUT_LATENCY: float = 0.08     # 80 ms PortAudio ring buffer cushion against GIL jitter
-KEEPALIVE_S: float = 60.0      # PC mic off: something goes to Gemini this often (idle sessions close at ~2 min)
+# PC mic off: something goes to Gemini this often. Idle sessions close at 2 min, and with a 60 s
+# keepalive they were still aborted (1008) at 171 s every time; 20 s held for 7 min (probed 2026-12-17)
+KEEPALIVE_S: float = 20.0
 SPEAKER_LEAD_BATCHES: int = 3          # batches (<=200 ms each) queued for the speaker thread
 SPEAKER_LEAD_S: float = 0.8            # most audio that can sit ahead of the speaker, incl. the one being written
 
@@ -2192,7 +2194,13 @@ class AlfredLive:
             "Sensitive or destructive requests originating from Alexa are strictly denied.\n\n"
         )
 
-        parts = [time_ctx, identity_ctx, heavenly_ctx, alexa_ctx]
+        # On the Echo's mic, a question starting with "Alfred" (a German name) was heard as German:
+        # answers like "Ich habe verstanden" and calls to the translator
+        lang_ctx = ("[LANGUAGE]\nThe user speaks English. Hear speech as English, "
+                    "and answer in English, unless they clearly ask for another language. "
+                    "\"Alfred\" is your name, not a sign of German. If a request is unclear, ask them to "
+                    "repeat it; never answer from an earlier question instead.\n\n")
+        parts = [time_ctx, identity_ctx, heavenly_ctx, alexa_ctx, lang_ctx]
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
@@ -2287,14 +2295,15 @@ class AlfredLive:
                 "high":   types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             }[res]
 
-        # Thinking is left at the server default deliberately. Forcing the budget
-        # to zero was measured on gemini-3.1-flash-live over interleaved trials
-        # and did not make the first word arrive sooner — this model does not
-        # appear to deliberate on the Live path, so pinning the field only adds a
-        # way for a future release to behave differently. Set "thinking_enabled"
-        # in config/api_keys.json to true to let it reason instead.
+        # Thinking is held at MINIMAL unless "thinking_enabled" is true in
+        # config/api_keys.json. A server that refuses the field turns
+        # _tuned_live off and reconnects on the plain config.
         if get_thinking_enabled():
             out["thinking_config"] = types.ThinkingConfig(thinking_budget=-1)
+        else:
+            # the server default still sent thought parts, so ALFRED sat in THINKING on plain
+            # questions; the planning tools do the real reasoning on their own model
+            out["thinking_config"] = types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
 
         return out
 
@@ -2581,6 +2590,13 @@ class AlfredLive:
         if not self.ui.muted and name not in ("go_to_sleep", "sleep", "sleep_mode", "shutdown_alfred", "shutdown_jarvis"):
             self.ui.set_state("LISTENING")
 
+        if name == "spotify_control":
+            from actions.spotify_control import is_quiet_success
+            if is_quiet_success(str(result)):
+                # the music is the answer: the spoken "Playing X, sir" talked over it
+                self._quiet_until = time.monotonic() + 15.0
+                result = f"{result} (Done. Say nothing.)"
+
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
         _extra = {"scheduling": _sched} if _sched else {}
@@ -2610,11 +2626,11 @@ class AlfredLive:
                 continue
             if msg.get("end"):
                 await self.session.send_realtime_input(audio_stream_end=True)
-                if not msg.get("follow_up"):
-                    # A follow-up had no wake word: if Gemini heard nothing to answer it was
-                    # noise (music, the reply's echo). Nudging it then made ALFRED answer the
-                    # nudge ("your message via the Echo is noted"), which opened another follow-up.
-                    asyncio.create_task(self._echo_end_of_speech(time.monotonic()))
+                # A follow-up had no wake word: if Gemini heard nothing to answer it was
+                # noise (music, the reply's echo). Nudging it then made ALFRED answer the
+                # nudge ("your message via the Echo is noted"), which opened another follow-up.
+                asyncio.create_task(self._echo_end_of_speech(
+                    time.monotonic(), nudge=not msg.get("follow_up")))
                 continue
             # Gemini 3.x Live rejects the old realtime_input.media_chunks field
             # (what `media=...` maps to) and closes the socket with a 1007. Send
@@ -2628,7 +2644,7 @@ class AlfredLive:
                 )
             )
 
-    async def _echo_end_of_speech(self, ended: float) -> None:
+    async def _echo_end_of_speech(self, ended: float, nudge: bool = True) -> None:
         """The Echo bridge says the user stopped talking. Gemini usually answers
         then; if proactive audio stays quiet (it may judge speech after "Alexa"
         not meant for ALFRED), ask it to answer: the wake word said it was."""
@@ -2638,6 +2654,19 @@ class AlfredLive:
         if getattr(self, "_model_active_at", 0.0) >= ended or self.session is None:
             return
         if getattr(self, "_is_speaking", False):
+            return
+        # No words heard since ALFRED last spoke: the Echo woke on music, a video or the
+        # reply's own echo. Nudged anyway, Gemini answered nothing with "your daily briefing
+        # has been delivered", and that reply opened the next wake: an endless loop.
+        if getattr(self, "_last_user_speech", 0.0) <= getattr(self, "_model_active_at", 0.0):
+            # 3 s more for a late transcript or reply, then the Echo stops waiting: it sat
+            # in its thinking lights for 20 s on every wake that had nothing to answer
+            await asyncio.sleep(3.0)
+            heard = getattr(self, "_last_user_speech", 0.0) > getattr(self, "_model_active_at", 0.0)
+            if getattr(self, "_model_active_at", 0.0) < ended and not heard and self._dashboard:
+                self._dashboard.tell_no_reply()
+            return
+        if not nudge:
             return
         try:
             await self.session.send_client_content(
@@ -2884,6 +2913,8 @@ class AlfredLive:
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
+                        elif time.monotonic() < getattr(self, "_quiet_until", 0.0):
+                            self._quiet_dropped = True  # discard: reply to a Spotify command that worked
                         else:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 self._turn_done_event.clear()
@@ -2949,9 +2980,14 @@ class AlfredLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self._quiet_until = 0.0     # the user spoke again: answer them
 
                         if sc.turn_complete:
                             self._turn_open = False
+                            if getattr(self, "_quiet_dropped", False):   # the muted reply is over
+                                self._quiet_until, self._quiet_dropped = 0.0, False
+                                if self._dashboard:      # the music was the answer: the Echo stops waiting
+                                    self._dashboard.tell_no_reply()
                             if self._turn_done_event:
                                 self._turn_done_event.set()
                             if self._dashboard:
@@ -3123,11 +3159,21 @@ class AlfredLive:
             # open (exclusive mode, wrong sample rate, device asleep) must not
             # cost the user their voice. Fall back to the default and say so.
             if _spk_dev is None:
-                raise
-            _tlog("ALFRED", "warn", f"Output device '{_spk_name}' failed: {_e} — using default", self._dashboard)
-            self.ui.write_log(f"SYS: Speaker '{_spk_name}' unavailable — using system default.")
-            stream = _open_spk(None)
-            _tlog("TTS", "speaker", "Fallback stream opened on system default", self._dashboard)
+                # PortAudio keeps the device list from start-up: after a device comes or goes
+                # (an iPhone mic, headphones) the default no longer opens (PaErrorCode -9986).
+                # Re-reading it closes every open stream, so only when the PC mic is off.
+                # shortcut: with the PC mic on this still fails until ALFRED restarts; upgrade by reopening the mic too
+                if self._pc_mic_on:
+                    raise
+                _tlog("ALFRED", "warn", f"Speaker failed: {_e} — re-reading audio devices", self._dashboard)
+                sd._terminate()
+                sd._initialize()
+                stream = _open_spk(None)
+            else:
+                _tlog("ALFRED", "warn", f"Output device '{_spk_name}' failed: {_e} — using default", self._dashboard)
+                self.ui.write_log(f"SYS: Speaker '{_spk_name}' unavailable — using system default.")
+                stream = _open_spk(None)
+                _tlog("TTS", "speaker", "Fallback stream opened on system default", self._dashboard)
 
         # Ask the device how far behind the speakers actually are, rather than
         # assuming. This is what the echo tail is sized from, so a machine with a
@@ -4379,7 +4425,10 @@ class AlfredLive:
                     _tlog("ALFRED", "warn", "Gemini Live session reset by Google (Code 1011 / session timeout / concurrency limit) — starting fresh session.", self._dashboard)
                     self.ui.write_log("SYS: Gemini Live session refreshed (Code 1011) — reconnecting clean...")
                     self._resume_handle = None
-                    self._conn_backoff = 2.0
+                    # back off before retrying: `continue` skips the sleep at the loop's end,
+                    # and instant retries kept Google answering 1011 thousands of times
+                    self._conn_backoff = min(max(getattr(self, "_conn_backoff", 0) * 2, 2.0), RECONNECT_MAX_S)
+                    await asyncio.sleep(self._conn_backoff)
                     continue
 
                 _tlog("ALFRED", "error", f"Error ({type(e).__name__}): {e}", self._dashboard)
@@ -4494,7 +4543,7 @@ def main():
     if any(arg in sys.argv for arg in ("--swift-orb", "--native-orb")):
         ui.enable_orb_mode(native=True)
     elif any(arg in sys.argv for arg in ("--orb", "--globe", "--mini")):
-        ui.enable_orb_mode(native=(sys.platform == "darwin"))
+        ui.enable_orb_mode(native=False)   # the themed (grayscale) Qt orb, as on Windows; --swift-orb for the Swift one
 
     def runner():
         """Wait for an API key, run AlfredLive and stop the monitor and scheduler on exit."""

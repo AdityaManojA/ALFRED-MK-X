@@ -252,18 +252,23 @@ def _ensure_network_access(port: int) -> None:
             if "disabled" in r.stdout.lower():
                 return  # firewall off — nothing to do
 
-            py = sys.executable
+            import shlex
+            # A venv's python is a symlink and the firewall lists the resolved binary, so match on
+            # that or the dialog would reappear on every launch; it also keeps a path with spaces whole
+            py = os.path.realpath(sys.executable)
             listed = subprocess.run(
                 [fw_ctl, "--listapps"], capture_output=True, text=True, timeout=5,
             )
-            if py in listed.stdout:
+            if py in listed.stdout or sys.executable in listed.stdout:
                 return  # already allowed
 
             print("[Dashboard] One-time network setup — enter your password in the macOS dialog.")
+            qpy = shlex.quote(py)
+            shell_cmd = f"{fw_ctl} --add {qpy} && {fw_ctl} --unblockapp {qpy}"
+            shell_cmd = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')   # AppleScript string escapes
             subprocess.run(
                 ["osascript", "-e",
-                 f'do shell script "{fw_ctl} --add {py} && {fw_ctl} --unblockapp {py}"'
-                 f' with administrator privileges'],
+                 f'do shell script "{shell_cmd}" with administrator privileges'],
                 timeout=60,
             )
         except Exception:
@@ -613,6 +618,16 @@ class DashboardServer:
             return
         try:
             q.put_nowait({"end": True})
+        except asyncio.QueueFull:
+            pass
+
+    def tell_no_reply(self) -> None:
+        """Tell /ws/audio clients that no spoken reply is coming, so the Echo stops waiting."""
+        q = self._reply_queue()
+        if q is None:
+            return
+        try:
+            q.put_nowait({"no_reply": True})
         except asyncio.QueueFull:
             pass
 
@@ -1155,7 +1170,9 @@ class DashboardServer:
             async def send_replies():
                 while True:
                     item = await self._idle_audio_queue.get()
-                    if item.get("end"):
+                    if item.get("no_reply"):
+                        await websocket.send_text('{"type": "no_reply"}')
+                    elif item.get("end"):
                         await websocket.send_text('{"type": "turn_end"}')
                     else:
                         await websocket.send_bytes(item["data"])
@@ -1255,7 +1272,9 @@ class DashboardServer:
                                 self._audio_queue.get(),
                                 timeout=0.1
                             )
-                            if audio_data.get("end"):
+                            if audio_data.get("no_reply"):
+                                await websocket.send_text('{"type": "no_reply"}')
+                            elif audio_data.get("end"):
                                 await websocket.send_text('{"type": "turn_end"}')
                             else:
                                 await websocket.send_bytes(audio_data["data"])
