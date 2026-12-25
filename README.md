@@ -153,8 +153,9 @@ streams to the PC all the time (about 256 kbit/s on the LAN), "Alexa" no longer 
 
 ### Prerequisites
 
-- **Operating system**: Windows 10 or 11. macOS and Linux are supported for the desktop
-  build below. **The Echo bridge and the launcher are tested on Windows only.**
+- **Operating system**: Windows 10 or 11, or macOS. Linux is supported for the desktop
+  build below. **The Echo bridge and the launcher run on Windows and macOS** (macOS: see
+  [ECHO-BRIDGE-MAC.md](ECHO-BRIDGE-MAC.md)).
 - **Python**: 3.12.x recommended. 3.11 also works. 3.13 is not recommended, because of
   binary wheel and C-extension problems with PyAudio, PyQt6 and PyAutoGUI.
 - **Hardware**: standard microphone and speakers (or an Echo Dot, see below). No dedicated GPU
@@ -186,16 +187,16 @@ Then continue with [Gemini key setup](#gemini-key-setup) and, for the Echo,
 ### macOS (Apple Silicon or Intel)
 
 ```bash
-# 1. Install prerequisites via Homebrew
-brew install yt-dlp ffmpeg portaudio python-tk@3.12
+# 1. Install Python 3.12 from python.org, or: brew install python@3.12
+#    (macOS's /usr/bin/python3 is 3.9, too old)
+#    Optional, for audio/video conversion: brew install ffmpeg
 
-# 2. Clone the repository and install dependencies
+# 2. Clone the repository
 git clone https://github.com/AdityaManojA/ALFRED-MK-X.git
 cd ALFRED-MK-X
-pip install -r requirements.txt
 
-# 3. Launch ALFRED (no Ollama needed; defaults to Gemini Live)
-python main.py
+# 3. Set up once (creates .venv and installs the packages), then launch ALFRED
+./run_macos.command
 ```
 
 ### Linux (Ubuntu, Debian, Fedora, Arch)
@@ -324,7 +325,8 @@ Add `-v` for more detail. You should see `Connected to the Echo`, then for each 
 `Wake word: listening`, `ALFRED answers` and `Reply played`.
 
 More on the bridge, including the list of fixes made while testing it live, is in
-[ECHO-BRIDGE-WINDOWS.md](ECHO-BRIDGE-WINDOWS.md).
+[ECHO-BRIDGE-WINDOWS.md](ECHO-BRIDGE-WINDOWS.md). For macOS, see
+[ECHO-BRIDGE-MAC.md](ECHO-BRIDGE-MAC.md).
 
 ---
 
@@ -1360,6 +1362,30 @@ py tools/train_wakeword.py --download --force
 
 ## Security and privacy
 
+### What leaves your computer
+
+ALFRED has no server of its own. In the default cloud mode it talks to these services from your
+computer, using your keys:
+
+- **Your voice**: the wake word is detected on your computer. Through the Echo, only your question
+  (after "Alfred", or a follow-up within 7 s) goes to Google's Gemini Live. With the PC mic on,
+  speech goes to Gemini whenever ALFRED is awake; if the wake word is off, that is all the time he
+  is not muted. Push-to-talk limits it to while you hold the key.
+- **Your screen, camera and files**: a picture or a file's text goes to Gemini when a request needs
+  it, for example *"what's on my screen"* or *"summarise this PDF"*.
+- **Connected services**: Spotify, Gmail, web search, weather and so on get what your request needs.
+
+What Google keeps, and for how long, is set by the
+[Gemini API terms](https://ai.google.dev/gemini-api/terms). To send nothing to Gemini, use
+[local mode](#local-and-air-gapped-mode).
+
+Kept on your computer, in ALFRED's folder, until you delete it:
+
+- `memory/long_term.json`: what ALFRED remembers, and short summaries of past conversations.
+- `data/echo_requests/`: recordings of the last 10 questions asked through the Echo.
+- `data/echo_wake_rejects/`: the last 20 sounds that were nearly taken for "Alfred".
+- `logs/`: on a Mac, or with the start script, what was said and done, as text.
+
 ### Sentry privacy rules
 
 ALFRED treats privacy in Sentry mode as a fixed rule, not a toggle:
@@ -1661,8 +1687,8 @@ Turn on Windows **Settings > Personalization > Colors > Transparency effects**, 
   ([summary](https://creativecommons.org/licenses/by-nc/4.0/)). Plus Jakarta Sans: SIL Open
   Font Licence (`assets/fonts/OFL.txt`).
 
-More: [ECHO-BRIDGE-WINDOWS.md](ECHO-BRIDGE-WINDOWS.md) for the bridge's details,
-[MARK_IX_README.md](MARK_IX_README.md) for the original Mark IX readme.
+More: [ECHO-BRIDGE-WINDOWS.md](ECHO-BRIDGE-WINDOWS.md) and [ECHO-BRIDGE-MAC.md](ECHO-BRIDGE-MAC.md)
+for the bridge's details, [MARK_IX_README.md](MARK_IX_README.md) for the original Mark IX readme.
 
 <p align="center">
   <a href="https://buymeacoffee.com/adityamanoj" target="_blank">

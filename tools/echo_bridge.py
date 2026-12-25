@@ -40,7 +40,9 @@ import collections
 import json
 import logging
 import os
+import re
 import ssl
+import subprocess
 import sys
 import time
 import urllib.request
@@ -53,6 +55,29 @@ except ImportError:                     # older websockets
 
 log = logging.getLogger("echo_bridge")
 ECHO_SILENT_S = 30.0    # no event from the Echo this long: the link is dead, reconnect
+# After a request ends (our "transcript" ends the Echo's stream) the Echo may not start listening
+# for the wake word again until it gets a fresh link (measured 2026-12-15: run-satellite, describe
+# or pong on the same link did nothing). No audio this long after a request: reconnect now
+ECHO_RESUME_S = 2.0     # the wake word is deaf until then: keep it short
+
+
+def _keep_request(chunks: list[bytes]) -> None:
+    """The last 10 questions as sent to ALFRED, in data/echo_requests: to hear what Gemini got."""
+    try:
+        import wave
+        d = Path(__file__).resolve().parent.parent / "data" / "echo_requests"
+        d.mkdir(parents=True, exist_ok=True)
+        for old in sorted(d.glob("*.wav"))[:-9]:
+            old.unlink()
+        with wave.open(str(d / f"{time.strftime('%H%M%S')}.wav"), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(MIC_RATE)
+            w.writeframes(b"".join(chunks))
+    except Exception as e:
+        log.debug("could not keep the request: %s", e)
+
+
+class EchoNotResumed(ConnectionError):
+    """The Echo's wake stream did not come back after a request: reconnect at once."""
 
 WYOMING_VERSION = "1.5.4"
 ECHO_PORT = 16700
@@ -101,10 +126,38 @@ BARGE_RUN = 6           # ~0.4 s
 TOKEN_FILE = Path.home() / ".alfred_echo_bridge.json"
 ECHO_PAGE_PORT = 28931      # hassmic's settings page: with ECHO_PORT, marks a hassmic Echo
 LAST_ECHO_FILE = Path(__file__).resolve().parent.parent / "data" / "echo_address.txt"
-FIND_AFTER = 3              # failed connects before looking for the Echo on the network
+FIND_AFTER = 1              # failed connects before looking for the Echo on the network
+ADB = Path.home() / "Library/Android/sdk/platform-tools/adb"
 
 
-async def _port_open(host: str, port: int, timeout: float = 1.5) -> bool:
+def echo_over_usb() -> bool:
+    """The Echo on this Mac's data cable: carry its link over USB (adb forward to 127.0.0.1),
+    which works on any Wi-Fi, even one the Echo has never joined."""
+    try:
+        out = subprocess.run([str(ADB), "devices"], capture_output=True, text=True, timeout=10).stdout
+        if not any(l.endswith("\tdevice") and ":" not in l for l in out.splitlines()[1:]):
+            return False
+        return subprocess.run([str(ADB), "forward", "tcp:16700", "tcp:16700"],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _my_address() -> str | None:
+    """This Mac's address on the current network (no packet is sent)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
+            so.connect(("10.255.255.255", 1))
+            return so.getsockname()[0]
+    except OSError:
+        return None
+
+
+SCAN_CONCURRENCY = 128      # connects in flight at once: 254 together fail on a busy or small-limit host
+
+
+async def _port_open(host: str, port: int, timeout: float = 2.5) -> bool:
     try:
         _, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         w.close()
@@ -116,12 +169,22 @@ async def _port_open(host: str, port: int, timeout: float = 1.5) -> bool:
 async def find_echo(near: str, port: int = ECHO_PORT) -> str | None:
     """An Echo running hassmic on near's /24 network: after a power cut the router may give
     it a new address. shortcut: /24 only, enough for a home network."""
-    base = near.rsplit(".", 1)[0]
-    hosts = [f"{base}.{i}" for i in range(1, 255)]
-    open_ = await asyncio.gather(*(_port_open(h, port) for h in hosts))
-    for h, ok in zip(hosts, open_):
-        if ok and await _port_open(h, ECHO_PAGE_PORT):
-            return h
+    bases = [near.rsplit(".", 1)[0]]
+    mine = _my_address()        # a new Wi-Fi: the Echo is on the Mac's network, not the old one
+    if mine and mine.rsplit(".", 1)[0] not in bases:
+        bases.append(mine.rsplit(".", 1)[0])
+    hosts = [f"{b}.{i}" for b in bases for i in range(1, 255) if b != "127.0.0"]
+    sem = asyncio.Semaphore(SCAN_CONCURRENCY)
+
+    async def probe(h: str) -> bool:
+        async with sem:
+            return await _port_open(h, port)
+
+    for _ in range(2):          # a sleeping Wi-Fi Echo can miss the first sweep
+        open_ = await asyncio.gather(*(probe(h) for h in hosts))
+        for h, ok in zip(hosts, open_):
+            if ok and await _port_open(h, ECHO_PAGE_PORT):
+                return h
     return None
 
 
@@ -158,6 +221,8 @@ def other_app_playing(threshold: float = 0.01, samples: int = 20) -> str:
     The follow-up window takes any speech-like sound as a question, so with music
     playing it heard the song, ALFRED answered it, and the next window heard the
     song again. ALFRED's and the bridge's own Python processes do not count."""
+    if sys.platform == "darwin":
+        return _mac_app_playing()
     if sys.platform != "win32":
         return ""
     try:
@@ -180,6 +245,41 @@ def other_app_playing(threshold: float = 0.01, samples: int = 20) -> str:
                 time.sleep(0.025)
     except Exception as e:
         log.debug("could not check other apps' audio: %s", e)
+    return ""
+
+
+def _mac_app_playing() -> str:
+    """macOS: an app that is playing sound holds a sleep assertion that coreaudiod takes on
+    its behalf ("Created for PID: N"). Those PIDs, minus Python, are the apps making sound."""
+    try:
+        out = subprocess.run(["pmset", "-g", "assertions"], capture_output=True,
+                             text=True, timeout=3).stdout
+    except Exception as e:
+        log.debug("could not check other apps' audio: %s", e)
+        return ""
+    # Each assertion is a "pid N(owner): ..." line, then "Created for PID: N." and "Resources:".
+    # Apps using a microphone (audio-in) hold one too: only audio-out means making sound.
+    pids, in_audio, pid = [], False, None
+    for line in out.splitlines():
+        if re.match(r"\s*pid \d+\(", line):
+            in_audio, pid = "(coreaudiod)" in line, None
+        elif in_audio:
+            m = re.search(r"Created for PID:\s*(\d+)", line)
+            if m:
+                pid = int(m.group(1))
+            elif pid is not None and "Resources:" in line and "audio-out" in line:
+                pids.append(pid)
+    for pid in pids:
+        if pid in (0, os.getpid(), os.getppid()):     # the parent: ALFRED.app, when it started this bridge
+            continue
+        try:
+            name = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True,
+                                  text=True, timeout=2).stdout.strip()
+        except Exception:
+            continue
+        name = os.path.basename(name)
+        if name and not name.lower().startswith("python") and name.lower() != "alfred":   # ALFRED.app's own replies
+            return name
     return ""
 
 
@@ -364,6 +464,8 @@ class Bridge:
                  follow_up: float = 0.0, wake: str = "alexa", cut_in: bool = False):
         self.echo_host, self.echo_port = echo_host, echo_port
         self.connected_once = False
+        self.relink = False             # we closed the link after a request: reconnect at once
+        self.resume_by = 0.0            # monotonic: the Echo's stream is due back by then (0: not waiting)
         # Keep a request's mic stream open through the reply, so a voice over it can cut in.
         # Needs the Echo's hassmic run with -D (duplex), or its mic is closed while it speaks
         self.cut_in = cut_in
@@ -473,13 +575,32 @@ class Bridge:
             try:
                 await self.serve_echo()
                 failed = 0
+                if self.relink:
+                    self.relink = False
+                    continue
+            except EchoNotResumed as e:
+                log.info("Echo link: %s; reconnecting now", e)
+                continue
             except (OSError, ConnectionError, asyncio.IncompleteReadError) as e:
+                if self.relink:                 # we closed it after a request: straight back
+                    self.relink = False
+                    log.info("Echo link: fresh link after the request")
+                    continue
                 log.warning("Echo link: %s; again in 5 s", e)
                 failed = 0 if self.connected_once else failed + 1
                 self.connected_once = False
+                if await asyncio.to_thread(echo_over_usb):     # (re)makes the USB forward
+                    if self.echo_host != "127.0.0.1":
+                        log.info("The Echo is on the USB cable: linking over that")
+                        self.echo_host = "127.0.0.1"
+                    await asyncio.sleep(2)
+                    continue
                 if failed >= FIND_AFTER:
                     failed = 0
-                    found = await find_echo(self.echo_host, self.echo_port)
+                    near = self.echo_host
+                    if near == "127.0.0.1":     # the cable is out: back to Wi-Fi
+                        near = (LAST_ECHO_FILE.read_text().strip() if LAST_ECHO_FILE.exists() else "") or near
+                    found = await find_echo(near, self.echo_port)
                     if found and found != self.echo_host:
                         log.info("The Echo moved to %s (was %s)", found, self.echo_host)
                         self.echo_host = found
@@ -590,10 +711,17 @@ class Bridge:
                     log.info("Listening %.0f s for a follow-up", self.after_reply)
             log.debug("Listening for 'Alfred'")
 
+    def _read_timeout(self) -> float:
+        """How long serve_echo waits for the Echo's next event: short while its stream is due back."""
+        if not self.resume_by:
+            return ECHO_SILENT_S
+        return min(ECHO_SILENT_S, max(0.1, self.resume_by - time.monotonic()))
+
     async def serve_echo(self) -> None:
         if self.detector is not None:
             self._loop_ref[:] = [asyncio.get_running_loop()]
         self.wake_armed = self.wake_pending = False
+        self.resume_by = 0.0
         try:                            # Windows waits ~21 s on an address nobody has
             reader, self.writer = await asyncio.wait_for(
                 asyncio.open_connection(self.echo_host, self.echo_port), 5)
@@ -601,8 +729,9 @@ class Bridge:
             raise ConnectionError(f"no answer from {self.echo_host}") from None
         log.info("Connected to the Echo at %s:%d", self.echo_host, self.echo_port)
         self.connected_once = True
-        try:                            # next start tries this address first
-            LAST_ECHO_FILE.write_text(self.echo_host)
+        try:                            # next start tries this address first (not USB's: it moves)
+            if self.echo_host != "127.0.0.1":
+                LAST_ECHO_FILE.write_text(self.echo_host)
         except OSError:
             pass
         await self.send("describe")
@@ -612,9 +741,13 @@ class Bridge:
                 try:
                     # The Echo streams or pings all the time; silence means it lost power or
                     # Wi-Fi without closing the link, which would otherwise wait here forever
-                    etype, data, payload = await asyncio.wait_for(wy_read(reader), ECHO_SILENT_S)
+                    etype, data, payload = await asyncio.wait_for(wy_read(reader), self._read_timeout())
                 except asyncio.TimeoutError:
+                    if self.resume_by:
+                        raise EchoNotResumed("the Echo did not resume listening after the request")
                     raise ConnectionError(f"nothing from the Echo for {ECHO_SILENT_S:.0f} s")
+                if etype == "run-pipeline":     # a new stream; audio alone may be the old one's tail
+                    self.resume_by = 0.0
                 if etype == "run-pipeline" and data.get("start_stage") == "wake":
                     # -w remote: the Echo streams so the wake word is heard here. One during a reply
                     # (for a barge-in) leaves the request alone
@@ -700,6 +833,11 @@ class Bridge:
                 prefix, self.barge_prefix = self.barge_prefix, None
                 self._start_request(prefix)
             else:
+                if self.writer is not None:
+                    # The Echo listens again only on a fresh link, and the read waiting on this one
+                    # would sit out its full 30 s first: deaf all that time. Relink now
+                    self.relink = True
+                    self.writer.close()
                 self._arm(after_reply=True)     # the Echo's wake word stream, if one runs already
 
     async def _pump_mic(self, mic: asyncio.Queue, ws) -> None:
@@ -717,8 +855,15 @@ class Bridge:
         pending = [held[i:i + 2048] for i in range(cut, len(held), 2048)]
         log.debug("dropped %.1f s of wake-word buffer", cut / (2 * MIC_RATE))
 
+        sent: list[bytes] = []             # what ALFRED got, kept to check what Gemini heard
+
+        async def _send(c: bytes) -> None:
+            sent.append(c)
+            await ws.send(c)
+
         before = collections.deque(maxlen=PREFIX_CHUNKS)   # sent ahead of the question's start
         talking, loud_run, quiet_run, listened, loudest = False, 0.0, 0.0, 0.0, 0
+        peaks: list[int] = []               # the room's hiss: this Dot's mic idles at ~500-1100, not ~50
         held_q: list[bytes] | None = None   # a start not yet long enough to be the question
         short_q: list[bytes] | None = None  # a short phrase before a pause: the wake word's end, or
                                             # a short question if nothing follows it
@@ -733,7 +878,12 @@ class Bridge:
             lvl = peak(chunk)
             if talking:
                 loudest = max(loudest, lvl)
+            peaks.append(lvl)
+            floor = sorted(peaks)[len(peaks) // 5] if len(peaks) >= 10 else 0
             loud = lvl > max(SPEECH_MIN, loudest * QUIET_FRACTION)
+            # the hiss decides only when you stop (else it ran to 10 s); deciding the start too
+            # turned the rest of a question after a pause into silence, and it was cut off
+            hushed = not loud or (talking and lvl <= 2 * floor)
             loud_run = loud_run + secs if loud else 0.0
             if not talking and loud and (quiet_run >= GAP_S or loud_run >= WAKE_TAIL_S):
                 talking, held_q, spoken, short_q = True, list(before), 0.0, None
@@ -741,17 +891,17 @@ class Bridge:
             if talking:
                 spoken += secs if loud else 0.0
                 if held_q is None:
-                    await ws.send(chunk)
+                    await _send(chunk)
                 else:
                     held_q.append(chunk)
                     if spoken >= MIN_QUESTION_S:
                         log.info("Question started")
                         for c in held_q:
-                            await ws.send(c)
+                            await _send(c)
                         held_q = None
             else:
                 before.append(chunk)
-            quiet_run = 0.0 if loud else quiet_run + secs
+            quiet_run = 0.0 if not hushed else quiet_run + secs
             log.debug("mic t=%.3f audio=%.3f peak %5d %s", time.monotonic() - start, listened,
                       lvl, "talking" if talking else "")
             if talking and held_q is not None and quiet_run >= END_SILENCE_S and listened < MAX_LISTEN_S:
@@ -765,8 +915,9 @@ class Bridge:
                 if short_done:
                     log.info("Nothing followed it: that was the question")
                 for c in (held_q or short_q or ()):     # a short question, or the limit came first
-                    await ws.send(c)
+                    await _send(c)
                 log.info("End of speech after %.1f s", listened)
+                _keep_request(sent)
                 if not self.follow_up and not self.cut_in:   # follow-up, cut-in: the stream stays open
                     await self._mic_off()
                 self.user_talking = False
@@ -895,6 +1046,16 @@ class Bridge:
                 event = json.loads(msg)
             except ValueError:
                 continue
+            if event.get("type") == "no_reply" and not answered and not speaking \
+                    and not self.user_talking:
+                # ALFRED chose not to speak (nothing heard, or the music was the answer):
+                # end now rather than sit 20 s in the Echo's thinking lights
+                log.info("ALFRED has nothing to say: ending quietly")
+                self.mic = None
+                if stream_open:
+                    await self._end_reply()
+                await self.send("error", {"text": "nothing heard", "code": "stt-no-text-recognized"})
+                return
             if event.get("type") == "turn_end" and speaking:
                 speaking = False
                 if not self.follow_up:
@@ -950,9 +1111,12 @@ def main() -> None:
         last = LAST_ECHO_FILE.read_text().strip()
     except OSError:
         last = ""
-    if last and last != args.echo:
+    if last and last != args.echo and args.echo != "127.0.0.1":    # 127.0.0.1: over USB (adb forward)
         log.info("Using the Echo's last address %s (given %s)", last, args.echo)
         args.echo = last
+    if args.echo != "127.0.0.1" and echo_over_usb():
+        log.info("The Echo is on the USB cable: linking over that (Wi-Fi %s as the fallback)", args.echo)
+        args.echo = "127.0.0.1"
     bridge = Bridge(args.echo, args.echo_port, args.alfred or saved["alfred"], saved["device_token"],
                     follow_up=args.follow_up, wake=args.wake, cut_in=args.cut_in)
     try:
