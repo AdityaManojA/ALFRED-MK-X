@@ -126,6 +126,8 @@ BARGE_RUN = 6           # ~0.4 s
 TOKEN_FILE = Path.home() / ".alfred_echo_bridge.json"
 ECHO_PAGE_PORT = 28931      # hassmic's settings page: with ECHO_PORT, marks a hassmic Echo
 LAST_ECHO_FILE = Path(__file__).resolve().parent.parent / "data" / "echo_address.txt"
+# Off by default: the scan trusts whatever answers on the Echo's ports, so any device on the Wi-Fi could pose as it.
+ECHO_SCAN = os.environ.get("ECHO_SCAN") == "1"
 FIND_AFTER = 1              # failed connects before looking for the Echo on the network
 ADB = Path.home() / "Library/Android/sdk/platform-tools/adb"
 
@@ -600,7 +602,7 @@ class Bridge:
                     near = self.echo_host
                     if near == "127.0.0.1":     # the cable is out: back to Wi-Fi
                         near = (LAST_ECHO_FILE.read_text().strip() if LAST_ECHO_FILE.exists() else "") or near
-                    found = await find_echo(near, self.echo_port)
+                    found = await find_echo(near, self.echo_port) if ECHO_SCAN else near
                     if found and found != self.echo_host:
                         log.info("The Echo moved to %s (was %s)", found, self.echo_host)
                         self.echo_host = found
